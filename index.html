@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Seed Balance Checker - Solana, Bitcoin, EVM</title>
+<style>
+  :root { --bg:#0b0e14; --card:#151b26; --line:#26303f; --txt:#e8eef7; --mut:#8a97ab; --ok:#39d98a; --warn:#ffb020; --acc:#6ea8ff; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui, Segoe UI, Roboto, Arial, sans-serif; background:var(--bg); color:var(--txt); }
+  .wrap { max-width:900px; margin:0 auto; padding:24px 16px 60px; }
+  h1 { font-size:22px; margin:0 0 4px; }
+  .sub { color:var(--mut); font-size:13px; margin-bottom:18px; }
+  .warn { background:#2a2110; border:1px solid #5a4717; color:#ffd27a; padding:10px 12px; border-radius:10px; font-size:13px; line-height:1.45; margin-bottom:16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px; margin-bottom:16px; }
+  label { display:block; font-size:12px; color:var(--mut); margin:10px 0 6px; text-transform:uppercase; letter-spacing:.06em; }
+  textarea, input { width:100%; background:#0e131c; color:var(--txt); border:1px solid var(--line); border-radius:10px; padding:12px; font:14px/1.45 ui-monospace, Menlo, Consolas, monospace; resize:vertical; outline:none; }
+  textarea:focus, input:focus { border-color:var(--acc); }
+  button { background:var(--acc); color:#07111f; border:0; border-radius:10px; padding:12px 18px; font-weight:700; font-size:14px; cursor:pointer; margin-top:14px; }
+  button:disabled { opacity:.55; cursor:default; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .status { color:var(--mut); font-size:13px; margin-top:10px; }
+  .err { color:#ff7a7a; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:9px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--mut); font-weight:600; font-size:11px; text-transform:uppercase; letter-spacing:.06em; }
+  td.addr { font-family:ui-monospace, Menlo, Consolas, monospace; word-break:break-all; font-size:12px; color:#cfe0fb; }
+  td.bal { font-family:ui-monospace, Menlo, Consolas, monospace; white-space:nowrap; }
+  .chain { font-weight:700; white-space:nowrap; }
+  a { color:var(--acc); text-decoration:none; }
+  a:hover { text-decoration:underline; }
+  .tok { color:var(--mut); font-size:11px; }
+  .copy { background:#223047; color:#cfe0fb; border-radius:7px; padding:4px 8px; font-size:11px; font-weight:600; margin-left:6px; cursor:pointer; }
+  .group-title { font-size:12px; color:var(--mut); margin:18px 0 4px; text-transform:uppercase; letter-spacing:.08em; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Seed Balance Checker</h1>
+  <div class="sub">Ek seed phrase daalo aur ek jagah dekho: Solana, Bitcoin aur EVM chains (Ethereum, BNB, Polygon, Arbitrum, Optimism, Base) ka balance.</div>
+
+  <div class="warn">
+    <b>Security:</b> ye page sirf tumhare browser me chalta hai. Seed phrase kahin save ya send nahi hota; sirf nikale gaye public address public RPC nodes par bheje jaate hain. Phir bhi: apne main wallet ka seed phrase kisi bhi website me mat daalo. Test ya bhoole hue wallet ke liye hi use karo.
+  </div>
+
+  <div class="card">
+    <label for="seed">Seed phrase (12 or 24 words)</label>
+    <textarea id="seed" rows="3" placeholder="word1 word2 word3 ..." autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
+    <label for="pass">Passphrase (optional, usually empty)</label>
+    <input id="pass" type="password" placeholder="leave empty if none" autocomplete="off">
+    <div class="row">
+      <button id="go">Check balances</button>
+      <div class="status" id="status"></div>
+    </div>
+  </div>
+
+  <div id="out"></div>
+</div>
+
+<script type="module">
+const CDN = (p) => `https://esm.sh/${p}`;
+let libs = null;
+async function loadLibs() {
+  if (libs) return libs;
+  const [bip39, wlEn, bip32, base, sha256, ripemd, ed, ethers] = await Promise.all([
+    import(CDN('@scure/bip39@1.4.0')),
+    import(CDN('@scure/bip39@1.4.0/wordlists/english')),
+    import(CDN('@scure/bip32@1.5.0')),
+    import(CDN('@scure/base@1.1.9')),
+    import(CDN('@noble/hashes@1.5.0/sha256')),
+    import(CDN('@noble/hashes@1.5.0/ripemd160')),
+    import(CDN('@noble/curves@1.4.2/ed25519')),
+    import(CDN('ethers@6.13.4')),
+  ]);
+  libs = { bip39, wlEn: wlEn.default || wlEn, bip32, base, sha256, ripemd, ed, ethers };
+  return libs;
+}
+
+// ---- SLIP-0010 ed25519 derivation on WebCrypto ----
+const enc = new TextEncoder();
+async function hmacSha512(keyBytes, dataBytes) {
+  const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: 'SHA-512' }, false, ['sign']);
+  return new Uint8Array(await crypto.subtle.sign('HMAC', key, dataBytes));
+}
+async function solanaKeypairFromSeed(seed, path = [44, 501, 0, 0]) {
+  let I = await hmacSha512(enc.encode('ed25519 seed'), seed);
+  let priv = I.slice(0, 32), chain = I.slice(32);
+  for (const idx of path) {
+    const data = new Uint8Array(37);
+    data[0] = 0;
+    data.set(priv, 1);
+    new DataView(data.buffer).setUint32(33, idx + 0x80000000, false);
+    I = await hmacSha512(chain, data);
+    priv = I.slice(0, 32); chain = I.slice(32);
+  }
+  return priv;
+}
+
+function hex(bytes) { return [...bytes].map(b => b.toString(16).padStart(2, '0')).join(''); }
+
+async function deriveAll(mnemonic, passphrase) {
+  const L = await loadLibs();
+  const seed = L.bip39.mnemonicToSeedSync(mnemonic, passphrase || '');
+  const root = L.bip32.HDKey.fromMasterSeed(seed);
+  const b58 = L.base.base58;
+
+  // EVM (BIP44 m/44'/60'/0'/0/0)
+  const evmPath = "m/44'/60'/0'/0/0";
+  const evmKey = root.derive(evmPath);
+  const evmAddr = L.ethers.HDNodeWallet.fromPhrase(mnemonic, passphrase || undefined, evmPath).address;
+
+  // BTC BIP84 native segwit (bc1...)
+  const btcKey = root.derive("m/84'/0'/0'/0/0");
+  const btcHash160 = L.ripemd(L.sha256(btcKey.publicKey));
+  const btcAddr = L.base.bech32.encode('bc', [0, ...L.base.bech32.toWords(btcHash160)]);
+
+  // Solana (m/44'/501'/0'/0')
+  const solPriv = await solanaKeypairFromSeed(seed);
+  const solPub = L.ed.getPublicKey(solPriv);
+  const solAddr = b58.encode(solPub);
+
+  return {
+    evmAddr,
+    btcAddr,
+    solAddr,
+    raw: { seed: hex(seed), evmPriv: hex(evmKey.privateKey), btcPriv: hex(btcKey.privateKey), solPriv: hex(solPriv) }
+  };
+}
+
+// ---------------- balances ----------------
+const EVM_CHAINS = [
+  { name: 'Ethereum', rpc: 'https://eth.llamarpc.com', sym: 'ETH', exp: 'https://etherscan.io/address/' },
+  { name: 'BNB Chain', rpc: 'https://bsc-dataseed.binance.org', sym: 'BNB', exp: 'https://bscscan.com/address/' },
+  { name: 'Polygon', rpc: 'https://polygon-rpc.com', sym: 'POL', exp: 'https://polygonscan.com/address/' },
+  { name: 'Arbitrum', rpc: 'https://arb1.arbitrum.io/rpc', sym: 'ETH', exp: 'https://arbiscan.io/address/' },
+  { name: 'Optimism', rpc: 'https://mainnet.optimism.io', sym: 'ETH', exp: 'https://optimistic.etherscan.io/address/' },
+  { name: 'Base', rpc: 'https://mainnet.base.org', sym: 'ETH', exp: 'https://basescan.org/address/' },
+];
+const USDC = {
+  Ethereum: { addr: '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48', dec: 6 },
+  Base: { addr: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', dec: 6 },
+  Polygon: { addr: '0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359', dec: 6 },
+};
+
+async function rpc(url, method, params) {
+  const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
+  const j = await r.json();
+  if (j.error) throw new Error(j.error.message || 'rpc error');
+  return j.result;
+}
+
+async function evmBalance(chain, addr) {
+  const hexBal = await rpc(chain.rpc, 'eth_getBalance', [addr, 'latest']);
+  let out = { native: Number(BigInt(hexBal)) / 1e18 };
+  if (USDC[chain.name]) {
+    try {
+      const data = '0x70a08231' + addr.slice(2).toLowerCase().padStart(64, '0');
+      const res = await rpc(chain.rpc, 'eth_call', [{ to: USDC[chain.name].addr, data }, 'latest']);
+      out.usdc = Number(BigInt(res === '0x' ? 0 : res)) / 10 ** USDC[chain.name].dec;
+    } catch (e) { out.usdc = null; }
+  }
+  return out;
+}
+
+async function btcBalance(addr) {
+  const r = await fetch(`https://mempool.space/api/address/${addr}`);
+  if (!r.ok) throw new Error('mempool.space error');
+  const j = await r.json();
+  const sats = j.chain_stats.funded_txo_sum - j.chain_stats.spent_txo_sum;
+  return { btc: sats / 1e8, sats, txs: j.chain_stats.tx_count };
+}
+
+async function solBalance(addr) {
+  const RPC = 'https://api.mainnet-beta.solana.com';
+  const lamports = await rpc(RPC, 'getBalance', [addr]);
+  const out = { sol: lamports.value / 1e9, tokens: [] };
+  try {
+    const res = await rpc(RPC, 'getTokenAccountsByOwner', [addr, { programId: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA' }, { encoding: 'jsonParsed' }]);
+    for (const t of res.value || []) {
+      const info = t.account.data.parsed.info;
+      const amt = info.tokenAmount.uiAmount || 0;
+      if (amt > 0) out.tokens.push({ mint: info.mint, amount: amt });
+    }
+    // USDC mint
+    const usdc = out.tokens.find(t => t.mint === 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v');
+    out.usdc = usdc ? usdc.amount : 0;
+  } catch (e) { out.usdc = null; }
+  return out;
+}
+
+// ---------------- UI ----------------
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+function short(a) { return a.length > 20 ? a.slice(0, 10) + '...' + a.slice(-8) : a; }
+
+function rowHtml(chain, addr, bal, exp) {
+  return `<tr><td class="chain">${esc(chain)}</td>
+    <td class="addr"><a href="${esc(exp)}${esc(addr)}" target="_blank" rel="noopener">${esc(addr)}</a></td>
+    <td class="bal">${bal}</td></tr>`;
+}
+
+$('go').addEventListener('click', async () => {
+  const mnemonic = $('seed').value.trim().toLowerCase().replace(/\s+/g, ' ');
+  const pass = $('pass').value;
+  const status = $('status'), out = $('out');
+  out.innerHTML = '';
+  if (!mnemonic) { status.textContent = 'seed phrase daalo pehle'; status.className = 'status err'; return; }
+  status.className = 'status'; status.textContent = 'checking...';
+  $('go').disabled = true;
+  try {
+    const L = await loadLibs();
+    const words = mnemonic.split(' ');
+    if (![12, 15, 18, 21, 24].includes(words.length) || !L.bip39.validateMnemonic(mnemonic, L.wlEn)) {
+      throw new Error('ye valid BIP39 seed phrase nahi hai (12 ya 24 words, spelling check karo)');
+    }
+    const d = await deriveAll(mnemonic, pass);
+
+    const html = [];
+    html.push(`<div class="card"><div class="group-title">Addresses</div>
+      <table>
+        <tr><th>Chain</th><th>Address</th><th>Balance</th></tr>
+        <tr><td class="chain">Solana</td><td class="addr">${esc(d.solAddr)}</td><td class="bal" id="b-sol">...</td></tr>
+        <tr><td class="chain">Bitcoin (BIP84)</td><td class="addr"><a href="https://mempool.space/address/${esc(d.btcAddr)}" target="_blank" rel="noopener">${esc(d.btcAddr)}</a></td><td class="bal" id="b-btc">...</td></tr>
+        <tr><td class="chain">EVM (all)</td><td class="addr"><a href="https://etherscan.io/address/${esc(d.evmAddr)}" target="_blank" rel="noopener">${esc(d.evmAddr)}</a></td><td class="bal">same on all EVM</td></tr>
+      </table></div>`);
+
+    html.push(`<div class="card"><div class="group-title">EVM chain balances</div><table id="evm-table">
+      <tr><th>Chain</th><th>Address</th><th>Balance</th></tr></table></div>`);
+    out.innerHTML = html.join('');
+
+    // async fill
+    const setTxt = (id, t) => { const el = document.getElementById(id); if (el) el.textContent = t; };
+
+    solBalance(d.solAddr).then(r => {
+      setTxt('b-sol', r.sol.toFixed(4) + ' SOL' + (r.usdc != null ? ' + ' + r.usdc.toFixed(2) + ' USDC' : ''));
+      if (r.tokens && r.tokens.length) {
+        const others = r.tokens.filter(t => t.mint !== 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v').slice(0, 6);
+        if (others.length) setTxt('b-sol', document.getElementById('b-sol').textContent + ' (' + others.length + ' other tokens)');
+      }
+    }).catch(e => setTxt('b-sol', 'error: ' + e.message));
+
+    btcBalance(d.btcAddr).then(r => setTxt('b-btc', r.btc.toFixed(8) + ' BTC')).catch(e => setTxt('b-btc', 'error: ' + e.message));
+
+    const tbl = document.getElementById('evm-table');
+    EVM_CHAINS.forEach(chain => {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `<td class="chain">${esc(chain.name)}</td><td class="addr"><a href="${esc(chain.exp)}${esc(d.evmAddr)}" target="_blank" rel="noopener">${esc(short(d.evmAddr))}</a></td><td class="bal" data-c="${esc(chain.name)}">...</td>`;
+      tbl.appendChild(tr);
+      evmBalance(chain, d.evmAddr).then(r => {
+        let t = r.native.toFixed(6) + ' ' + chain.sym;
+        if (r.usdc != null && r.usdc > 0) t += ' + ' + r.usdc.toFixed(2) + ' USDC';
+        if (r.usdc === 0) t += ' + 0 USDC';
+        tr.querySelector('td.bal').textContent = t;
+      }).catch(e => { tr.querySelector('td.bal').textContent = 'error: ' + e.message; });
+    });
+
+    status.textContent = 'done';
+  } catch (e) {
+    status.textContent = e.message || String(e);
+    status.className = 'status err';
+  } finally {
+    $('go').disabled = false;
+  }
+});
+</script>
+</body>
+</html>
