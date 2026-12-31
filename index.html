@@ -181,17 +181,44 @@ async function btcBalance(addr) {
 async function solBalance(addr) {
   const RPC = ['https://solana-rpc.publicnode.com', 'https://api.mainnet-beta.solana.com'];
   const lamports = await rpc(RPC, 'getBalance', [addr]);
-  const out = { sol: lamports.value / 1e9, tokens: [] };
+  const out = { sol: lamports.value / 1e9, usdc: null, otherTokens: 0 };
   try {
-    const res = await rpc(RPC, 'getTokenAccountsByOwner', [addr, { programId: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA' }, { encoding: 'jsonParsed' }]);
-    for (const t of res.value || []) {
-      const info = t.account.data.parsed.info;
-      const amt = info.tokenAmount.uiAmount || 0;
-      if (amt > 0) out.tokens.push({ mint: info.mint, amount: amt });
+    const L = await loadLibs();
+    const b58 = L.base.base58;
+    const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+    const TOKEN_PROG = b58.decode('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA');
+    const ATA_PROG = b58.decode('ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL');
+    const P = (1n << 255n) - 19n;
+    const powModBig = (b, e, m) => { let r = 1n; b %= m; while (e > 0n) { if (e & 1n) r = r * b % m; b = b * b % m; e >>= 1n; } return r; };
+    const D = ((P - 121665n) * powModBig(121666n, P - 2n, P)) % P;
+    function isOnCurve(h) {
+      let y = 0n; for (let i = 31; i >= 0; i--) y = (y << 8n) | BigInt(h[i]);
+      const sign = y >> 255n; y &= (1n << 255n) - 1n;
+      if (y >= P) return false;
+      const y2 = y * y % P;
+      const num = (y2 - 1n + P) % P;
+      const den = (D * y2 + 1n) % P;
+      const x2 = num * powModBig(den, P - 2n, P) % P;
+      if (x2 === 0n) return true;
+      return powModBig(x2, (P - 1n) / 2n, P) === 1n;
     }
-    // USDC mint
-    const usdc = out.tokens.find(t => t.mint === 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v');
-    out.usdc = usdc ? usdc.amount : 0;
+    function concatBytes(...arrs) { const len = arrs.reduce((a, x) => a + x.length, 0); const r = new Uint8Array(len); let o = 0; for (const a of arrs) { r.set(a, o); o += a.length; } return r; }
+    function findATA(owner, mint) {
+      const ownerB = b58.decode(owner), mintB = b58.decode(mint);
+      for (let bump = 255; bump >= 0; bump--) {
+        const h = L.sha256(concatBytes(ownerB, TOKEN_PROG, mintB, new Uint8Array([bump]), ATA_PROG, enc.encode('ProgramDerivedAddress')));
+        if (!isOnCurve(h)) return b58.encode(h);
+      }
+      return null;
+    }
+    const ata = findATA(addr, USDC_MINT);
+    if (ata) {
+      const info = await rpc(RPC, 'getAccountInfo', [ata, { encoding: 'jsonParsed' }]);
+      if (info && info.value && info.value.data && info.value.data.parsed) {
+        const amt = info.value.data.parsed.info.tokenAmount;
+        out.usdc = amt.uiAmount || 0;
+      } else out.usdc = 0;
+    }
   } catch (e) { out.usdc = null; }
   return out;
 }
@@ -241,10 +268,6 @@ $('go').addEventListener('click', async () => {
 
     solBalance(d.solAddr).then(r => {
       setTxt('b-sol', r.sol.toFixed(4) + ' SOL' + (r.usdc != null ? ' + ' + r.usdc.toFixed(2) + ' USDC' : ''));
-      if (r.tokens && r.tokens.length) {
-        const others = r.tokens.filter(t => t.mint !== 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v').slice(0, 6);
-        if (others.length) setTxt('b-sol', document.getElementById('b-sol').textContent + ' (' + others.length + ' other tokens)');
-      }
     }).catch(e => setTxt('b-sol', 'error: ' + e.message));
 
     btcBalance(d.btcAddr).then(r => setTxt('b-btc', r.btc.toFixed(8) + ' BTC')).catch(e => setTxt('b-btc', 'error: ' + e.message));
