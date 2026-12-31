@@ -72,7 +72,7 @@ async function loadLibs() {
     import(CDN('@noble/curves@1.4.2/ed25519')),
     import(CDN('ethers@6.13.4')),
   ]);
-  libs = { bip39, wlEn: wlEn.default || wlEn, bip32, base, sha256, ripemd, ed, ethers };
+  libs = { bip39, wlEn: wlEn.wordlist || wlEn.english || wlEn.default || wlEn, bip32, base, sha256, ripemd, ed, ethers };
   return libs;
 }
 
