@@ -129,12 +129,12 @@ async function deriveAll(mnemonic, passphrase) {
 
 // ---------------- balances ----------------
 const EVM_CHAINS = [
-  { name: 'Ethereum', rpc: 'https://eth.llamarpc.com', sym: 'ETH', exp: 'https://etherscan.io/address/' },
-  { name: 'BNB Chain', rpc: 'https://bsc-dataseed.binance.org', sym: 'BNB', exp: 'https://bscscan.com/address/' },
-  { name: 'Polygon', rpc: 'https://polygon-rpc.com', sym: 'POL', exp: 'https://polygonscan.com/address/' },
-  { name: 'Arbitrum', rpc: 'https://arb1.arbitrum.io/rpc', sym: 'ETH', exp: 'https://arbiscan.io/address/' },
-  { name: 'Optimism', rpc: 'https://mainnet.optimism.io', sym: 'ETH', exp: 'https://optimistic.etherscan.io/address/' },
-  { name: 'Base', rpc: 'https://mainnet.base.org', sym: 'ETH', exp: 'https://basescan.org/address/' },
+  { name: 'Ethereum', rpcs: ['https://ethereum-rpc.publicnode.com', 'https://eth.llamarpc.com'], sym: 'ETH', exp: 'https://etherscan.io/address/' },
+  { name: 'BNB Chain', rpcs: ['https://bsc-rpc.publicnode.com', 'https://bsc-dataseed.binance.org'], sym: 'BNB', exp: 'https://bscscan.com/address/' },
+  { name: 'Polygon', rpcs: ['https://polygon-bor-rpc.publicnode.com', 'https://polygon-rpc.com'], sym: 'POL', exp: 'https://polygonscan.com/address/' },
+  { name: 'Arbitrum', rpcs: ['https://arbitrum-one-rpc.publicnode.com', 'https://arb1.arbitrum.io/rpc'], sym: 'ETH', exp: 'https://arbiscan.io/address/' },
+  { name: 'Optimism', rpcs: ['https://optimism-rpc.publicnode.com', 'https://mainnet.optimism.io'], sym: 'ETH', exp: 'https://optimistic.etherscan.io/address/' },
+  { name: 'Base', rpcs: ['https://base-rpc.publicnode.com', 'https://mainnet.base.org'], sym: 'ETH', exp: 'https://basescan.org/address/' },
 ];
 const USDC = {
   Ethereum: { addr: '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48', dec: 6 },
@@ -142,20 +142,28 @@ const USDC = {
   Polygon: { addr: '0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359', dec: 6 },
 };
 
-async function rpc(url, method, params) {
+async function rpcOne(url, method, params) {
   const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
   const j = await r.json();
   if (j.error) throw new Error(j.error.message || 'rpc error');
   return j.result;
 }
+async function rpc(urls, method, params) {
+  if (typeof urls === 'string') urls = [urls];
+  let lastErr;
+  for (const u of urls) {
+    try { return await rpcOne(u, method, params); } catch (e) { lastErr = e; }
+  }
+  throw lastErr;
+}
 
 async function evmBalance(chain, addr) {
-  const hexBal = await rpc(chain.rpc, 'eth_getBalance', [addr, 'latest']);
+  const hexBal = await rpc(chain.rpcs, 'eth_getBalance', [addr, 'latest']);
   let out = { native: Number(BigInt(hexBal)) / 1e18 };
   if (USDC[chain.name]) {
     try {
       const data = '0x70a08231' + addr.slice(2).toLowerCase().padStart(64, '0');
-      const res = await rpc(chain.rpc, 'eth_call', [{ to: USDC[chain.name].addr, data }, 'latest']);
+      const res = await rpc(chain.rpcs, 'eth_call', [{ to: USDC[chain.name].addr, data }, 'latest']);
       out.usdc = Number(BigInt(res === '0x' ? 0 : res)) / 10 ** USDC[chain.name].dec;
     } catch (e) { out.usdc = null; }
   }
@@ -171,7 +179,7 @@ async function btcBalance(addr) {
 }
 
 async function solBalance(addr) {
-  const RPC = 'https://api.mainnet-beta.solana.com';
+  const RPC = ['https://solana-rpc.publicnode.com', 'https://api.mainnet-beta.solana.com'];
   const lamports = await rpc(RPC, 'getBalance', [addr]);
   const out = { sol: lamports.value / 1e9, tokens: [] };
   try {
