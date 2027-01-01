@@ -32,22 +32,45 @@
   .tok { color:var(--mut); font-size:11px; }
   .copy { background:#223047; color:#cfe0fb; border-radius:7px; padding:4px 8px; font-size:11px; font-weight:600; margin-left:6px; cursor:pointer; }
   .group-title { font-size:12px; color:var(--mut); margin:18px 0 4px; text-transform:uppercase; letter-spacing:.08em; }
+  .modes { display:flex; gap:8px; margin-bottom:4px; }
+  .mode-btn { background:#0e131c; color:var(--mut); border:1px solid var(--line); border-radius:10px; padding:8px 14px; font-weight:600; font-size:13px; cursor:pointer; margin-top:0; }
+  .mode-btn.active { background:var(--acc); color:#07111f; border-color:var(--acc); }
+  .count { color:var(--mut); font-size:12px; margin-top:6px; }
+  .hidden { display:none !important; }
+  .summary-line { font-size:13px; margin:4px 0; }
+  .kuch { font-size:17px; font-weight:700; color:var(--warn); margin:2px 0 6px; }
+  .note { color:var(--mut); font-size:12px; margin-top:6px; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <h1>Seed Balance Checker</h1>
-  <div class="sub">Ek seed phrase daalo aur ek jagah dekho: Solana, Bitcoin aur EVM chains (Ethereum, BNB, Polygon, Arbitrum, Optimism, Base) ka balance.</div>
+  <div class="sub">Ek ya bahut saare seed phrases daalo aur ek jagah dekho: Solana, Bitcoin aur EVM chains (Ethereum, BNB, Polygon, Arbitrum, Optimism, Base) ka balance.</div>
 
   <div class="warn">
     <b>Security:</b> ye page sirf tumhare browser me chalta hai. Seed phrase kahin save ya send nahi hota; sirf nikale gaye public address public RPC nodes par bheje jaate hain. Phir bhi: apne main wallet ka seed phrase kisi bhi website me mat daalo. Test ya bhoole hue wallet ke liye hi use karo.
   </div>
 
   <div class="card">
-    <label for="seed">Seed phrase (12 or 24 words)</label>
-    <textarea id="seed" rows="3" placeholder="word1 word2 word3 ..." autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
-    <label for="pass">Passphrase (optional, usually empty)</label>
-    <input id="pass" type="password" placeholder="leave empty if none" autocomplete="off">
+    <div class="modes">
+      <button type="button" class="mode-btn active" data-mode="single" id="modeSingle">Ek seed</button>
+      <button type="button" class="mode-btn" data-mode="bulk" id="modeBulk">Bahut seeds</button>
+    </div>
+
+    <div id="singleBox">
+      <label for="seed">Seed phrase (12 or 24 words)</label>
+      <textarea id="seed" rows="3" placeholder="word1 word2 word3 ..." autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
+      <label for="pass">Passphrase (optional, usually empty)</label>
+      <input id="pass" type="password" placeholder="leave empty if none" autocomplete="off">
+    </div>
+
+    <div id="bulkBox" class="hidden">
+      <label for="bulkSeed">Seed phrases (ek line me ek)</label>
+      <textarea id="bulkSeed" rows="8" placeholder="word1 word2 ... word12&#10;131 word1 word2 ... word12&#10;..." autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
+      <div class="count" id="bulkCount">0 seeds</div>
+      <div class="note">Blank lines, extra spaces aur line ke shuru me number (jaise "131") ignore hote hain. Passphrase bulk mode me apply nahi hota.</div>
+    </div>
+
     <div class="row">
       <button id="go">Check balances</button>
       <div class="status" id="status"></div>
@@ -107,7 +130,7 @@ async function deriveAll(mnemonic, passphrase) {
   // EVM (BIP44 m/44'/60'/0'/0/0)
   const evmPath = "m/44'/60'/0'/0/0";
   const evmKey = root.derive(evmPath);
-  const evmAddr = L.ethers.HDNodeWallet.fromPhrase(mnemonic, passphrase || undefined, evmPath).address;
+  const evmAddr = L.ethers.computeAddress('0x' + hex(evmKey.publicKey));
 
   // BTC BIP84 native segwit (bc1...)
   const btcKey = root.derive("m/84'/0'/0'/0/0");
@@ -127,6 +150,38 @@ async function deriveAll(mnemonic, passphrase) {
   };
 }
 
+// ---------------- network: limited concurrency + retry ----------------
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const NET_CONCURRENCY = 10;
+let netActive = 0;
+const netQueue = [];
+async function netAcquire() {
+  while (netActive >= NET_CONCURRENCY) await new Promise(r => netQueue.push(r));
+  netActive++;
+}
+function netRelease() {
+  netActive--;
+  const next = netQueue.shift();
+  if (next) next();
+}
+async function fetchLimited(url, opts, tries = 3) {
+  let lastErr;
+  for (let a = 0; a < tries; a++) {
+    await netAcquire();
+    try {
+      const r = await fetch(url, opts);
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r;
+    } catch (e) {
+      lastErr = e;
+    } finally {
+      netRelease();
+    }
+    if (a < tries - 1) await sleep(500 * Math.pow(2, a) + Math.random() * 300);
+  }
+  throw lastErr;
+}
+
 // ---------------- balances ----------------
 const EVM_CHAINS = [
   { name: 'Ethereum', rpcs: ['https://ethereum-rpc.publicnode.com', 'https://eth.llamarpc.com'], sym: 'ETH', exp: 'https://etherscan.io/address/' },
@@ -143,7 +198,7 @@ const USDC = {
 };
 
 async function rpcOne(url, method, params) {
-  const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
+  const r = await fetchLimited(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) }, 1);
   const j = await r.json();
   if (j.error) throw new Error(j.error.message || 'rpc error');
   return j.result;
@@ -151,8 +206,11 @@ async function rpcOne(url, method, params) {
 async function rpc(urls, method, params) {
   if (typeof urls === 'string') urls = [urls];
   let lastErr;
-  for (const u of urls) {
-    try { return await rpcOne(u, method, params); } catch (e) { lastErr = e; }
+  for (let round = 0; round < 3; round++) {
+    for (const u of urls) {
+      try { return await rpcOne(u, method, params); } catch (e) { lastErr = e; }
+    }
+    if (round < 2) await sleep(500 * (round + 1) + Math.random() * 300);
   }
   throw lastErr;
 }
@@ -171,8 +229,7 @@ async function evmBalance(chain, addr) {
 }
 
 async function btcBalance(addr) {
-  const r = await fetch(`https://mempool.space/api/address/${addr}`);
-  if (!r.ok) throw new Error('mempool.space error');
+  const r = await fetchLimited(`https://mempool.space/api/address/${addr}`, {}, 3);
   const j = await r.json();
   const sats = j.chain_stats.funded_txo_sum - j.chain_stats.spent_txo_sum;
   return { btc: sats / 1e8, sats, txs: j.chain_stats.tx_count };
@@ -223,6 +280,19 @@ async function solBalance(addr) {
   return out;
 }
 
+async function checkSeed(mnemonic) {
+  const d = await deriveAll(mnemonic, '');
+  const res = { evmAddr: d.evmAddr, btcAddr: d.btcAddr, solAddr: d.solAddr, sol: null, btc: null, evm: {}, fatal: null };
+  const tasks = [];
+  tasks.push(solBalance(d.solAddr).then(r => { res.sol = r; }).catch(e => { res.solErr = e.message || String(e); }));
+  tasks.push(btcBalance(d.btcAddr).then(r => { res.btc = r; }).catch(e => { res.btcErr = e.message || String(e); }));
+  for (const chain of EVM_CHAINS) {
+    tasks.push(evmBalance(chain, d.evmAddr).then(r => { res.evm[chain.name] = r; }).catch(e => { res.evm[chain.name] = { error: e.message || String(e) }; }));
+  }
+  await Promise.all(tasks);
+  return res;
+}
+
 // ---------------- UI ----------------
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -234,7 +304,8 @@ function rowHtml(chain, addr, bal, exp) {
     <td class="bal">${bal}</td></tr>`;
 }
 
-$('go').addEventListener('click', async () => {
+// ---------------- single seed mode ----------------
+async function runSingle() {
   const mnemonic = $('seed').value.trim().toLowerCase().replace(/\s+/g, ' ');
   const pass = $('pass').value;
   const status = $('status'), out = $('out');
@@ -292,6 +363,279 @@ $('go').addEventListener('click', async () => {
   } finally {
     $('go').disabled = false;
   }
+}
+
+// ---------------- bulk seed mode ----------------
+const SEED_CONCURRENCY = 4;
+
+function parseBulk(text) {
+  const lines = text.split(/\r?\n/);
+  const entries = [];
+  lines.forEach((raw, idx) => {
+    let line = raw.trim();
+    if (!line) return;
+    // strip leading number like "131 word1 word2 ..." or "131. word1 ..."
+    line = line.replace(/^\d+\s*[\.\)\:\-]?\s+/, '');
+    line = line.toLowerCase().replace(/\s+/g, ' ').trim();
+    if (!line) return;
+    const words = line.split(' ').filter(Boolean);
+    entries.push({ lineNo: idx + 1, raw: raw.trim(), mnemonic: line, words: words.length });
+  });
+  return entries;
+}
+
+function seedTextLabel(e) {
+  const w = e.mnemonic.split(' ');
+  if (w.length <= 4) return w.join(' ');
+  return w.slice(0, 2).join(' ') + ' … ' + w[w.length - 1];
+}
+
+function fmtEvm(native, sym, usdc) {
+  const parts = [];
+  if (native > 0) parts.push(native.toFixed(6) + ' ' + sym);
+  if (usdc && usdc > 0) parts.push(usdc.toFixed(2) + ' USDC');
+  return parts.join(' + ');
+}
+function fmtSol(sol, usdc) {
+  const parts = [];
+  if (sol > 0) parts.push(sol.toFixed(4) + ' SOL');
+  if (usdc && usdc > 0) parts.push(usdc.toFixed(2) + ' USDC');
+  return parts.join(' + ');
+}
+function fmtBtc(btc) { return btc.toFixed(8) + ' BTC'; }
+
+function renderInvalid(invalid) {
+  if (!invalid.length) return '';
+  const rows = invalid.map(v => {
+    const txt = v.raw.length > 90 ? v.raw.slice(0, 90) + '...' : v.raw;
+    return `<tr><td class="chain">#${v.lineNo}</td><td class="addr">${esc(txt)}</td><td>${esc(v.reason)}</td></tr>`;
+  }).join('');
+  return `<div class="card"><div class="group-title">Invalid lines (${invalid.length})</div>
+    <table><tr><th>Line</th><th>Text</th><th>Reason</th></tr>${rows}</table></div>`;
+}
+
+function renderBulk(results, invalid, totalLines) {
+  const fundedRows = [];
+  const errors = [];
+  const zeroSeeds = [];
+  const erroredOnly = [];
+  const totals = { Bitcoin: { btc: 0 }, Solana: { sol: 0, usdc: 0 } };
+  for (const c of EVM_CHAINS) totals[c.name] = { native: 0, usdc: 0, sym: c.sym };
+
+  results.forEach((r, i) => {
+    const seedNo = i + 1;
+    const label = `#${seedNo} · ${seedTextLabel(r)}`;
+    let hasBal = false;
+    let hasErr = false;
+
+    if (r.fatal) {
+      hasErr = true;
+      errors.push({ seedNo, chain: 'derive', msg: r.fatal });
+    }
+
+    // Solana
+    if (r.solErr) {
+      hasErr = true;
+      errors.push({ seedNo, chain: 'Solana', msg: r.solErr });
+    } else if (r.sol) {
+      if (r.sol.sol > 0 || (r.sol.usdc || 0) > 0) {
+        hasBal = true;
+        totals.Solana.sol += r.sol.sol;
+        if (r.sol.usdc > 0) totals.Solana.usdc += r.sol.usdc;
+        fundedRows.push({ seed: label, chain: 'Solana', addr: r.solAddr, amount: fmtSol(r.sol.sol, r.sol.usdc), exp: 'https://solscan.io/account/' });
+      } else if (r.sol.usdc == null) {
+        hasErr = true;
+        errors.push({ seedNo, chain: 'Solana USDC', msg: 'USDC balance check fail' });
+      }
+    }
+
+    // Bitcoin
+    if (r.btcErr) {
+      hasErr = true;
+      errors.push({ seedNo, chain: 'Bitcoin', msg: r.btcErr });
+    } else if (r.btc) {
+      if (r.btc.btc > 0) {
+        hasBal = true;
+        totals.Bitcoin.btc += r.btc.btc;
+        fundedRows.push({ seed: label, chain: 'Bitcoin (BIP84)', addr: r.btcAddr, amount: fmtBtc(r.btc.btc), exp: 'https://mempool.space/address/' });
+      }
+    }
+
+    // EVM chains
+    for (const chain of EVM_CHAINS) {
+      const b = r.evm[chain.name];
+      if (!b) { hasErr = true; errors.push({ seedNo, chain: chain.name, msg: 'check nahi hua' }); continue; }
+      if (b.error) {
+        hasErr = true;
+        errors.push({ seedNo, chain: chain.name, msg: b.error });
+        continue;
+      }
+      const usdc = b.usdc || 0;
+      if (b.native > 0 || usdc > 0) {
+        hasBal = true;
+        totals[chain.name].native += b.native;
+        if (usdc > 0) totals[chain.name].usdc += usdc;
+        fundedRows.push({ seed: label, chain: chain.name, addr: r.evmAddr, amount: fmtEvm(b.native, chain.sym, b.usdc), exp: chain.exp });
+      }
+    }
+
+    if (!hasBal) {
+      if (hasErr) erroredOnly.push(seedNo);
+      else zeroSeeds.push(seedNo);
+    }
+  });
+
+  const fundedSeeds = new Set();
+  results.forEach((r, i) => {
+    let hasBal = false;
+    if (r.sol && (r.sol.sol > 0 || (r.sol.usdc || 0) > 0)) hasBal = true;
+    if (r.btc && r.btc.btc > 0) hasBal = true;
+    for (const chain of EVM_CHAINS) {
+      const b = r.evm[chain.name];
+      if (b && !b.error && (b.native > 0 || (b.usdc || 0) > 0)) hasBal = true;
+    }
+    if (hasBal) fundedSeeds.add(i + 1);
+  });
+
+  const html = [];
+
+  // summary
+  const totalRows = [];
+  if (totals.Bitcoin.btc > 0) totalRows.push(`<tr><td class="chain">Bitcoin</td><td class="bal">${fmtBtc(totals.Bitcoin.btc)}</td></tr>`);
+  if (totals.Solana.sol > 0 || totals.Solana.usdc > 0) totalRows.push(`<tr><td class="chain">Solana</td><td class="bal">${fmtSol(totals.Solana.sol, totals.Solana.usdc)}</td></tr>`);
+  for (const chain of EVM_CHAINS) {
+    const t = totals[chain.name];
+    if (t.native > 0 || t.usdc > 0) totalRows.push(`<tr><td class="chain">${esc(chain.name)}</td><td class="bal">${fmtEvm(t.native, chain.sym, t.usdc)}</td></tr>`);
+  }
+
+  html.push(`<div class="card"><div class="group-title">Summary</div>
+    <div class="summary-line"><b>Seeds checked:</b> ${results.length} valid · ${invalid.length} invalid (${totalLines} lines total)</div>
+    <div class="summary-line"><b>Seeds with balance:</b> ${fundedSeeds.size} of ${results.length}</div>
+    <div class="summary-line"><b>Zero balance:</b> ${zeroSeeds.length} seeds${erroredOnly.length ? ` · <b>Check failed:</b> ${erroredOnly.length} seeds` : ''}</div>
+    ${totalRows.length ? `<div class="group-title" style="margin-top:12px">Total balance</div>
+      <table><tr><th>Chain</th><th>Total</th></tr>${totalRows.join('')}</table>` : ''}
+  </div>`);
+
+  // funded table or kuch nahi mila
+  if (fundedRows.length) {
+    const rows = fundedRows.map(r => `<tr>
+      <td class="chain">${esc(r.seed)}</td>
+      <td class="chain">${esc(r.chain)}</td>
+      <td class="addr">${esc(r.addr)}</td>
+      <td class="bal">${esc(r.amount)}</td>
+      <td><a href="${esc(r.exp)}${esc(r.addr)}" target="_blank" rel="noopener">view</a></td>
+    </tr>`).join('');
+    html.push(`<div class="card"><div class="group-title">Funded addresses (${fundedRows.length})</div>
+      <table><tr><th>Seed</th><th>Chain</th><th>Address</th><th>Amount</th><th>Explorer</th></tr>${rows}</table></div>`);
+  } else {
+    html.push(`<div class="card"><div class="kuch">kuch nahi mila</div>
+      <div class="summary-line">Kisi bhi valid seed ke address me balance nahi mila.</div>
+      ${zeroSeeds.length ? `<div class="note">Zero-balance seeds: ${zeroSeeds.length}</div>` : ''}
+    </div>`);
+  }
+
+  if (zeroSeeds.length && fundedRows.length) {
+    html.push(`<div class="card"><div class="group-title">Zero balance</div>
+      <div class="summary-line">${zeroSeeds.length} seeds me koi balance nahi mila (hidden).</div></div>`);
+  }
+
+  html.push(renderInvalid(invalid));
+
+  if (errors.length) {
+    const shown = errors.slice(0, 100);
+    const rows = shown.map(e => `<tr><td class="chain">#${e.seedNo}</td><td class="chain">${esc(e.chain)}</td><td>${esc(e.msg)}</td></tr>`).join('');
+    html.push(`<div class="card"><div class="group-title">Check errors (${errors.length})</div>
+      <table><tr><th>Seed</th><th>Chain</th><th>Error</th></tr>${rows}</table>
+      ${errors.length > shown.length ? `<div class="note">... aur ${errors.length - shown.length} errors (sirf pehle 100 dikhaye)</div>` : ''}
+    </div>`);
+  }
+
+  return html.join('');
+}
+
+async function runBulk() {
+  const status = $('status'), out = $('out');
+  out.innerHTML = '';
+  const entries = parseBulk($('bulkSeed').value);
+  if (!entries.length) {
+    status.textContent = 'seed phrases daalo pehle (ek line me ek)';
+    status.className = 'status err';
+    return;
+  }
+  $('go').disabled = true;
+  status.className = 'status';
+  status.textContent = `validating ${entries.length} seeds...`;
+  try {
+    const L = await loadLibs();
+    const valid = [], invalid = [];
+    for (const e of entries) {
+      let ok = false;
+      try {
+        ok = [12, 15, 18, 21, 24].includes(e.words) && L.bip39.validateMnemonic(e.mnemonic, L.wlEn);
+      } catch (err) { ok = false; }
+      if (ok) valid.push(e);
+      else invalid.push({ ...e, reason: [12, 15, 18, 21, 24].includes(e.words) ? 'BIP39 checksum / word galat' : `${e.words} words (12/15/18/21/24 chahiye)` });
+    }
+    if (!valid.length) {
+      status.textContent = 'koi valid seed phrase nahi mila';
+      status.className = 'status err';
+      out.innerHTML = renderInvalid(invalid);
+      return;
+    }
+
+    const total = valid.length;
+    let done = 0;
+    status.textContent = `checking 0/${total}`;
+    const results = new Array(total);
+    let nextIdx = 0;
+    const worker = async () => {
+      while (true) {
+        const i = nextIdx++;
+        if (i >= total) return;
+        let r;
+        try {
+          r = await checkSeed(valid[i].mnemonic);
+        } catch (err) {
+          r = { evmAddr: '', btcAddr: '', solAddr: '', sol: null, btc: null, evm: {}, fatal: err.message || String(err) };
+        }
+        results[i] = { ...valid[i], ...r };
+        done++;
+        status.textContent = `checking ${done}/${total}`;
+        await sleep(0);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(SEED_CONCURRENCY, total) }, () => worker()));
+    status.textContent = 'done';
+    out.innerHTML = renderBulk(results, invalid, entries.length);
+  } catch (e) {
+    status.textContent = e.message || String(e);
+    status.className = 'status err';
+  } finally {
+    $('go').disabled = false;
+  }
+}
+
+// ---------------- mode toggle + events ----------------
+let mode = 'single';
+function setMode(m) {
+  mode = m;
+  $('modeSingle').classList.toggle('active', m === 'single');
+  $('modeBulk').classList.toggle('active', m === 'bulk');
+  $('singleBox').classList.toggle('hidden', m !== 'single');
+  $('bulkBox').classList.toggle('hidden', m !== 'bulk');
+  $('go').textContent = m === 'single' ? 'Check balances' : 'Check all seeds';
+  $('status').textContent = '';
+  $('status').className = 'status';
+  $('out').innerHTML = '';
+}
+$('modeSingle').addEventListener('click', () => setMode('single'));
+$('modeBulk').addEventListener('click', () => setMode('bulk'));
+$('bulkSeed').addEventListener('input', () => {
+  const n = parseBulk($('bulkSeed').value).length;
+  $('bulkCount').textContent = `${n} seeds`;
+});
+$('go').addEventListener('click', () => {
+  if (mode === 'bulk') runBulk(); else runSingle();
 });
 </script>
 </body>
