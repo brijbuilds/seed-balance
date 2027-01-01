@@ -275,12 +275,26 @@ async function btcBlockstream(addr) {
 // mempool.space is tried first. One probe request checks it; if the probe fails,
 // blockstream.info is used for 30s before mempool.space is probed again.
 // While mempool is known good, requests go to it directly and a failure streak
-// switches to blockstream for 15s. This keeps the batch fast when mempool is slow/limited.
+// switches to blockstream for 20s. This keeps the batch fast when mempool is slow/limited.
 let mempoolState = 'unknown'; // 'unknown' | 'ok' | 'skip'
 let mempoolFailStreak = 0;
 let mempoolSkipUntil = 0;
 let mempoolProbInFlight = false;
+// mempool.space limits bursts, so only a few of its requests run at the same time.
+const MEMPOOL_CONCURRENCY = 4;
+let mpActive = 0;
+const mpQueue = [];
+async function mpAcquire() {
+  while (mpActive >= MEMPOOL_CONCURRENCY) await new Promise(r => mpQueue.push(r));
+  mpActive++;
+}
+function mpRelease() {
+  mpActive--;
+  const next = mpQueue.shift();
+  if (next) next();
+}
 async function btcMempool(addr) {
+  await mpAcquire();
   await netAcquire();
   try {
     const r = await fetchTimed(BTC_APIS[0] + addr, {}, 2500);
@@ -295,15 +309,16 @@ async function btcMempool(addr) {
       mempoolSkipUntil = performance.now() + 30000;
     } else {
       mempoolFailStreak++;
-      if (mempoolFailStreak >= 3) {
+      if (mempoolFailStreak >= 2) {
         mempoolState = 'skip';
-        mempoolSkipUntil = performance.now() + 15000;
+        mempoolSkipUntil = performance.now() + 20000;
         mempoolFailStreak = 0;
       }
     }
     throw e;
   } finally {
     netRelease();
+    mpRelease();
   }
 }
 async function btcBalance(addr) {
