@@ -40,6 +40,8 @@
   .summary-line { font-size:13px; margin:4px 0; }
   .kuch { font-size:17px; font-weight:700; color:var(--warn); margin:2px 0 6px; }
   .note { color:var(--mut); font-size:12px; margin-top:6px; }
+  .chk { display:flex; align-items:center; gap:8px; text-transform:none; letter-spacing:0; font-size:13px; color:var(--txt); margin:12px 0 0; cursor:pointer; }
+  .chk input { width:auto; margin:0; padding:0; }
 </style>
 </head>
 <body>
@@ -69,6 +71,8 @@
       <textarea id="bulkSeed" rows="8" placeholder="word1 word2 ... word12&#10;131 word1 word2 ... word12&#10;..." autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
       <div class="count" id="bulkCount">0 seeds</div>
       <div class="note">Blank lines, extra spaces aur line ke shuru me number (jaise "131") ignore hote hain. Passphrase bulk mode me apply nahi hota.</div>
+      <label class="chk"><input type="checkbox" id="allChains"> Sab chains bhi check karo (BNB, Polygon, Arbitrum, Optimism, Base)</label>
+      <div class="note">Default quick check: Bitcoin, Ethereum (ETH + USDC) aur Solana (SOL + USDC).</div>
     </div>
 
     <div class="row">
@@ -125,7 +129,6 @@ async function deriveAll(mnemonic, passphrase) {
   const L = await loadLibs();
   const seed = L.bip39.mnemonicToSeedSync(mnemonic, passphrase || '');
   const root = L.bip32.HDKey.fromMasterSeed(seed);
-  const b58 = L.base.base58;
 
   // EVM (BIP44 m/44'/60'/0'/0/0)
   const evmPath = "m/44'/60'/0'/0/0";
@@ -140,7 +143,7 @@ async function deriveAll(mnemonic, passphrase) {
   // Solana (m/44'/501'/0'/0')
   const solPriv = await solanaKeypairFromSeed(seed);
   const solPub = L.ed.getPublicKey(solPriv);
-  const solAddr = b58.encode(solPub);
+  const solAddr = L.base.base58.encode(solPub);
 
   return {
     evmAddr,
@@ -150,9 +153,9 @@ async function deriveAll(mnemonic, passphrase) {
   };
 }
 
-// ---------------- network: limited concurrency + retry ----------------
+// ---------------- network: limited concurrency + short timeout + retry on failure ----------------
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-const NET_CONCURRENCY = 10;
+const NET_CONCURRENCY = 24;
 let netActive = 0;
 const netQueue = [];
 async function netAcquire() {
@@ -164,25 +167,18 @@ function netRelease() {
   const next = netQueue.shift();
   if (next) next();
 }
-async function fetchLimited(url, opts, tries = 3) {
-  let lastErr;
-  for (let a = 0; a < tries; a++) {
-    await netAcquire();
-    try {
-      const r = await fetch(url, opts);
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      return r;
-    } catch (e) {
-      lastErr = e;
-    } finally {
-      netRelease();
-    }
-    if (a < tries - 1) await sleep(500 * Math.pow(2, a) + Math.random() * 300);
+const REQ_TIMEOUT = 8000;
+async function fetchTimed(url, opts, ms) {
+  const ac = new AbortController();
+  const t = setTimeout(() => ac.abort(), ms || REQ_TIMEOUT);
+  try {
+    return await fetch(url, { ...(opts || {}), signal: ac.signal });
+  } finally {
+    clearTimeout(t);
   }
-  throw lastErr;
 }
 
-// ---------------- balances ----------------
+// ---------------- chains ----------------
 const EVM_CHAINS = [
   { name: 'Ethereum', rpcs: ['https://ethereum-rpc.publicnode.com', 'https://eth.llamarpc.com'], sym: 'ETH', exp: 'https://etherscan.io/address/' },
   { name: 'BNB Chain', rpcs: ['https://bsc-rpc.publicnode.com', 'https://bsc-dataseed.binance.org'], sym: 'BNB', exp: 'https://bscscan.com/address/' },
@@ -196,97 +192,200 @@ const USDC = {
   Base: { addr: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', dec: 6 },
   Polygon: { addr: '0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359', dec: 6 },
 };
+const SOL_RPCS = ['https://solana-rpc.publicnode.com', 'https://api.mainnet-beta.solana.com'];
+const BTC_APIS = ['https://mempool.space/api/address/', 'https://blockstream.info/api/address/'];
 
-async function rpcOne(url, method, params) {
-  const r = await fetchLimited(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) }, 1);
-  const j = await r.json();
-  if (j.error) throw new Error(j.error.message || 'rpc error');
-  return j.result;
-}
-async function rpc(urls, method, params) {
+// One JSON-RPC batch request per call set; first URL only, fallback/retry on failure.
+// Returns one { result } or { error } per call.
+async function rpcBatch(urls, calls, rounds = 2) {
   if (typeof urls === 'string') urls = [urls];
+  const body = JSON.stringify(calls.map((c, i) => ({ jsonrpc: '2.0', id: i + 1, method: c.method, params: c.params })));
+  const opts = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body };
   let lastErr;
-  for (let round = 0; round < 3; round++) {
+  for (let round = 0; round < rounds; round++) {
     for (const u of urls) {
-      try { return await rpcOne(u, method, params); } catch (e) { lastErr = e; }
+      await netAcquire();
+      try {
+        const r = await fetchTimed(u, opts);
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        const j = await r.json();
+        if (!Array.isArray(j)) {
+          if (j && j.error) throw new Error(j.error.message || 'rpc error');
+          if (j && j.result !== undefined && calls.length === 1) return [{ result: j.result }];
+          throw new Error('bad rpc batch response');
+        }
+        const byId = new Map(j.map(x => [x.id, x]));
+        return calls.map((c, i) => {
+          const x = byId.get(i + 1);
+          if (!x) return { error: 'missing rpc result' };
+          if (x.error) return { error: x.error.message || 'rpc error' };
+          return { result: x.result };
+        });
+      } catch (e) {
+        lastErr = e;
+      } finally {
+        netRelease();
+      }
     }
-    if (round < 2) await sleep(500 * (round + 1) + Math.random() * 300);
+    if (round < rounds - 1) await sleep(400 * (round + 1) + Math.random() * 300);
   }
   throw lastErr;
 }
 
 async function evmBalance(chain, addr) {
-  const hexBal = await rpc(chain.rpcs, 'eth_getBalance', [addr, 'latest']);
-  let out = { native: Number(BigInt(hexBal)) / 1e18 };
-  if (USDC[chain.name]) {
-    try {
-      const data = '0x70a08231' + addr.slice(2).toLowerCase().padStart(64, '0');
-      const res = await rpc(chain.rpcs, 'eth_call', [{ to: USDC[chain.name].addr, data }, 'latest']);
-      out.usdc = Number(BigInt(res === '0x' ? 0 : res)) / 10 ** USDC[chain.name].dec;
-    } catch (e) { out.usdc = null; }
+  const calls = [{ method: 'eth_getBalance', params: [addr, 'latest'] }];
+  const usdcDef = USDC[chain.name];
+  if (usdcDef) {
+    const data = '0x70a08231' + addr.slice(2).toLowerCase().padStart(64, '0');
+    calls.push({ method: 'eth_call', params: [{ to: usdcDef.addr, data }, 'latest'] });
+  }
+  const res = await rpcBatch(chain.rpcs, calls);
+  if (res[0].error) throw new Error(res[0].error);
+  const out = { native: Number(BigInt(res[0].result)) / 1e18 };
+  if (usdcDef) {
+    const c = res[1];
+    out.usdc = c.error ? null : Number(BigInt(c.result === '0x' ? 0 : c.result)) / 10 ** usdcDef.dec;
   }
   return out;
 }
 
-async function btcBalance(addr) {
-  const r = await fetchLimited(`https://mempool.space/api/address/${addr}`, {}, 3);
-  const j = await r.json();
+function parseBtcJson(j) {
   const sats = j.chain_stats.funded_txo_sum - j.chain_stats.spent_txo_sum;
   return { btc: sats / 1e8, sats, txs: j.chain_stats.tx_count };
 }
+// blockstream.info fallback, retried only on failure.
+async function btcBlockstream(addr) {
+  const u = BTC_APIS[1] + addr;
+  let lastErr;
+  for (let round = 0; round < 2; round++) {
+    await netAcquire();
+    try {
+      const r = await fetchTimed(u, {}, 6000);
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return parseBtcJson(await r.json());
+    } catch (e) {
+      lastErr = e;
+    } finally {
+      netRelease();
+    }
+    if (round < 1) await sleep(400 + Math.random() * 300);
+  }
+  throw lastErr;
+}
+// mempool.space is tried first. One probe request checks it; if the probe fails,
+// blockstream.info is used for 30s before mempool.space is probed again.
+// While mempool is known good, requests go to it directly and a failure streak
+// switches to blockstream for 15s. This keeps the batch fast when mempool is slow/limited.
+let mempoolState = 'unknown'; // 'unknown' | 'ok' | 'skip'
+let mempoolFailStreak = 0;
+let mempoolSkipUntil = 0;
+let mempoolProbInFlight = false;
+async function btcMempool(addr) {
+  await netAcquire();
+  try {
+    const r = await fetchTimed(BTC_APIS[0] + addr, {}, 2500);
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const j = await r.json();
+    mempoolState = 'ok';
+    mempoolFailStreak = 0;
+    return parseBtcJson(j);
+  } catch (e) {
+    if (mempoolState === 'unknown') {
+      mempoolState = 'skip';
+      mempoolSkipUntil = performance.now() + 30000;
+    } else {
+      mempoolFailStreak++;
+      if (mempoolFailStreak >= 3) {
+        mempoolState = 'skip';
+        mempoolSkipUntil = performance.now() + 15000;
+        mempoolFailStreak = 0;
+      }
+    }
+    throw e;
+  } finally {
+    netRelease();
+  }
+}
+async function btcBalance(addr) {
+  if (mempoolState === 'skip' && performance.now() >= mempoolSkipUntil) mempoolState = 'unknown';
+  if (mempoolState === 'ok' || (mempoolState === 'unknown' && !mempoolProbInFlight)) {
+    const isProbe = mempoolState === 'unknown';
+    if (isProbe) mempoolProbInFlight = true;
+    try {
+      return await btcMempool(addr);
+    } catch (e) {
+      // fall through to blockstream
+    } finally {
+      if (isProbe) mempoolProbInFlight = false;
+    }
+  }
+  return await btcBlockstream(addr);
+}
+
+// Solana helpers are built once and reused for every seed.
+let solCtx = null;
+async function getSolCtx() {
+  if (solCtx) return solCtx;
+  const L = await loadLibs();
+  const b58 = L.base.base58;
+  const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+  const TOKEN_PROG = b58.decode('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA');
+  const ATA_PROG = b58.decode('ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL');
+  const P = (1n << 255n) - 19n;
+  const powModBig = (b, e, m) => { let r = 1n; b %= m; while (e > 0n) { if (e & 1n) r = r * b % m; b = b * b % m; e >>= 1n; } return r; };
+  const D = ((P - 121665n) * powModBig(121666n, P - 2n, P)) % P;
+  function isOnCurve(h) {
+    let y = 0n; for (let i = 31; i >= 0; i--) y = (y << 8n) | BigInt(h[i]);
+    y &= (1n << 255n) - 1n;
+    if (y >= P) return false;
+    const y2 = y * y % P;
+    const num = (y2 - 1n + P) % P;
+    const den = (D * y2 + 1n) % P;
+    const x2 = num * powModBig(den, P - 2n, P) % P;
+    if (x2 === 0n) return true;
+    return powModBig(x2, (P - 1n) / 2n, P) === 1n;
+  }
+  function concatBytes(...arrs) { const len = arrs.reduce((a, x) => a + x.length, 0); const r = new Uint8Array(len); let o = 0; for (const a of arrs) { r.set(a, o); o += a.length; } return r; }
+  const mintB = b58.decode(USDC_MINT);
+  function findATA(owner) {
+    const ownerB = b58.decode(owner);
+    for (let bump = 255; bump >= 0; bump--) {
+      const h = L.sha256(concatBytes(ownerB, TOKEN_PROG, mintB, new Uint8Array([bump]), ATA_PROG, enc.encode('ProgramDerivedAddress')));
+      if (!isOnCurve(h)) return b58.encode(h);
+    }
+    return null;
+  }
+  solCtx = { findATA };
+  return solCtx;
+}
 
 async function solBalance(addr) {
-  const RPC = ['https://solana-rpc.publicnode.com', 'https://api.mainnet-beta.solana.com'];
-  const lamports = await rpc(RPC, 'getBalance', [addr]);
-  const out = { sol: lamports.value / 1e9, usdc: null, otherTokens: 0 };
-  try {
-    const L = await loadLibs();
-    const b58 = L.base.base58;
-    const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
-    const TOKEN_PROG = b58.decode('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA');
-    const ATA_PROG = b58.decode('ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL');
-    const P = (1n << 255n) - 19n;
-    const powModBig = (b, e, m) => { let r = 1n; b %= m; while (e > 0n) { if (e & 1n) r = r * b % m; b = b * b % m; e >>= 1n; } return r; };
-    const D = ((P - 121665n) * powModBig(121666n, P - 2n, P)) % P;
-    function isOnCurve(h) {
-      let y = 0n; for (let i = 31; i >= 0; i--) y = (y << 8n) | BigInt(h[i]);
-      const sign = y >> 255n; y &= (1n << 255n) - 1n;
-      if (y >= P) return false;
-      const y2 = y * y % P;
-      const num = (y2 - 1n + P) % P;
-      const den = (D * y2 + 1n) % P;
-      const x2 = num * powModBig(den, P - 2n, P) % P;
-      if (x2 === 0n) return true;
-      return powModBig(x2, (P - 1n) / 2n, P) === 1n;
+  const ctx = await getSolCtx();
+  const ata = ctx.findATA(addr);
+  const calls = [{ method: 'getBalance', params: [addr] }];
+  if (ata) calls.push({ method: 'getAccountInfo', params: [ata, { encoding: 'jsonParsed' }] });
+  const res = await rpcBatch(SOL_RPCS, calls);
+  if (res[0].error) throw new Error(res[0].error);
+  const out = { sol: res[0].result.value / 1e9, usdc: 0, otherTokens: 0 };
+  if (ata) {
+    const c = res[1];
+    if (c.error) out.usdc = null;
+    else {
+      const info = c.result && c.result.value;
+      const parsed = info && info.data && info.data.parsed;
+      out.usdc = parsed ? (parsed.info.tokenAmount.uiAmount || 0) : 0;
     }
-    function concatBytes(...arrs) { const len = arrs.reduce((a, x) => a + x.length, 0); const r = new Uint8Array(len); let o = 0; for (const a of arrs) { r.set(a, o); o += a.length; } return r; }
-    function findATA(owner, mint) {
-      const ownerB = b58.decode(owner), mintB = b58.decode(mint);
-      for (let bump = 255; bump >= 0; bump--) {
-        const h = L.sha256(concatBytes(ownerB, TOKEN_PROG, mintB, new Uint8Array([bump]), ATA_PROG, enc.encode('ProgramDerivedAddress')));
-        if (!isOnCurve(h)) return b58.encode(h);
-      }
-      return null;
-    }
-    const ata = findATA(addr, USDC_MINT);
-    if (ata) {
-      const info = await rpc(RPC, 'getAccountInfo', [ata, { encoding: 'jsonParsed' }]);
-      if (info && info.value && info.value.data && info.value.data.parsed) {
-        const amt = info.value.data.parsed.info.tokenAmount;
-        out.usdc = amt.uiAmount || 0;
-      } else out.usdc = 0;
-    }
-  } catch (e) { out.usdc = null; }
+  }
   return out;
 }
 
-async function checkSeed(mnemonic) {
+async function checkSeed(mnemonic, chains) {
   const d = await deriveAll(mnemonic, '');
   const res = { evmAddr: d.evmAddr, btcAddr: d.btcAddr, solAddr: d.solAddr, sol: null, btc: null, evm: {}, fatal: null };
   const tasks = [];
   tasks.push(solBalance(d.solAddr).then(r => { res.sol = r; }).catch(e => { res.solErr = e.message || String(e); }));
   tasks.push(btcBalance(d.btcAddr).then(r => { res.btc = r; }).catch(e => { res.btcErr = e.message || String(e); }));
-  for (const chain of EVM_CHAINS) {
+  for (const chain of chains) {
     tasks.push(evmBalance(chain, d.evmAddr).then(r => { res.evm[chain.name] = r; }).catch(e => { res.evm[chain.name] = { error: e.message || String(e) }; }));
   }
   await Promise.all(tasks);
@@ -297,12 +396,6 @@ async function checkSeed(mnemonic) {
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 function short(a) { return a.length > 20 ? a.slice(0, 10) + '...' + a.slice(-8) : a; }
-
-function rowHtml(chain, addr, bal, exp) {
-  return `<tr><td class="chain">${esc(chain)}</td>
-    <td class="addr"><a href="${esc(exp)}${esc(addr)}" target="_blank" rel="noopener">${esc(addr)}</a></td>
-    <td class="bal">${bal}</td></tr>`;
-}
 
 // ---------------- single seed mode ----------------
 async function runSingle() {
@@ -366,7 +459,7 @@ async function runSingle() {
 }
 
 // ---------------- bulk seed mode ----------------
-const SEED_CONCURRENCY = 4;
+const SEED_CONCURRENCY = 12;
 
 function parseBulk(text) {
   const lines = text.split(/\r?\n/);
@@ -414,13 +507,13 @@ function renderInvalid(invalid) {
     <table><tr><th>Line</th><th>Text</th><th>Reason</th></tr>${rows}</table></div>`;
 }
 
-function renderBulk(results, invalid, totalLines) {
+function renderBulk(results, invalid, totalLines, chains, elapsedMs) {
   const fundedRows = [];
   const errors = [];
   const zeroSeeds = [];
   const erroredOnly = [];
   const totals = { Bitcoin: { btc: 0 }, Solana: { sol: 0, usdc: 0 } };
-  for (const c of EVM_CHAINS) totals[c.name] = { native: 0, usdc: 0, sym: c.sym };
+  for (const c of chains) totals[c.name] = { native: 0, usdc: 0, sym: c.sym };
 
   results.forEach((r, i) => {
     const seedNo = i + 1;
@@ -461,8 +554,8 @@ function renderBulk(results, invalid, totalLines) {
       }
     }
 
-    // EVM chains
-    for (const chain of EVM_CHAINS) {
+    // EVM chains (only the checked ones)
+    for (const chain of chains) {
       const b = r.evm[chain.name];
       if (!b) { hasErr = true; errors.push({ seedNo, chain: chain.name, msg: 'check nahi hua' }); continue; }
       if (b.error) {
@@ -477,6 +570,10 @@ function renderBulk(results, invalid, totalLines) {
         if (usdc > 0) totals[chain.name].usdc += usdc;
         fundedRows.push({ seed: label, chain: chain.name, addr: r.evmAddr, amount: fmtEvm(b.native, chain.sym, b.usdc), exp: chain.exp });
       }
+      if (USDC[chain.name] && b.usdc == null) {
+        hasErr = true;
+        errors.push({ seedNo, chain: chain.name, msg: 'USDC balance check fail' });
+      }
     }
 
     if (!hasBal) {
@@ -486,11 +583,12 @@ function renderBulk(results, invalid, totalLines) {
   });
 
   const fundedSeeds = new Set();
+  // count unique seeds with balance via results scan
   results.forEach((r, i) => {
     let hasBal = false;
     if (r.sol && (r.sol.sol > 0 || (r.sol.usdc || 0) > 0)) hasBal = true;
     if (r.btc && r.btc.btc > 0) hasBal = true;
-    for (const chain of EVM_CHAINS) {
+    for (const chain of chains) {
       const b = r.evm[chain.name];
       if (b && !b.error && (b.native > 0 || (b.usdc || 0) > 0)) hasBal = true;
     }
@@ -503,15 +601,18 @@ function renderBulk(results, invalid, totalLines) {
   const totalRows = [];
   if (totals.Bitcoin.btc > 0) totalRows.push(`<tr><td class="chain">Bitcoin</td><td class="bal">${fmtBtc(totals.Bitcoin.btc)}</td></tr>`);
   if (totals.Solana.sol > 0 || totals.Solana.usdc > 0) totalRows.push(`<tr><td class="chain">Solana</td><td class="bal">${fmtSol(totals.Solana.sol, totals.Solana.usdc)}</td></tr>`);
-  for (const chain of EVM_CHAINS) {
+  for (const chain of chains) {
     const t = totals[chain.name];
     if (t.native > 0 || t.usdc > 0) totalRows.push(`<tr><td class="chain">${esc(chain.name)}</td><td class="bal">${fmtEvm(t.native, chain.sym, t.usdc)}</td></tr>`);
   }
 
+  const checkedNames = ['Bitcoin', 'Solana', ...chains.map(c => c.name)].join(', ');
   html.push(`<div class="card"><div class="group-title">Summary</div>
     <div class="summary-line"><b>Seeds checked:</b> ${results.length} valid · ${invalid.length} invalid (${totalLines} lines total)</div>
     <div class="summary-line"><b>Seeds with balance:</b> ${fundedSeeds.size} of ${results.length}</div>
     <div class="summary-line"><b>Zero balance:</b> ${zeroSeeds.length} seeds${erroredOnly.length ? ` · <b>Check failed:</b> ${erroredOnly.length} seeds` : ''}</div>
+    <div class="summary-line"><b>Chains checked:</b> ${esc(checkedNames)}</div>
+    ${elapsedMs != null ? `<div class="summary-line"><b>Time:</b> ${(elapsedMs / 1000).toFixed(1)}s</div>` : ''}
     ${totalRows.length ? `<div class="group-title" style="margin-top:12px">Total balance</div>
       <table><tr><th>Chain</th><th>Total</th></tr>${totalRows.join('')}</table>` : ''}
   </div>`);
@@ -534,13 +635,16 @@ function renderBulk(results, invalid, totalLines) {
     </div>`);
   }
 
+  // zero balance detail (simple count list if desired keep count only)
   if (zeroSeeds.length && fundedRows.length) {
     html.push(`<div class="card"><div class="group-title">Zero balance</div>
       <div class="summary-line">${zeroSeeds.length} seeds me koi balance nahi mila (hidden).</div></div>`);
   }
 
+  // invalid lines
   html.push(renderInvalid(invalid));
 
+  // errors
   if (errors.length) {
     const shown = errors.slice(0, 100);
     const rows = shown.map(e => `<tr><td class="chain">#${e.seedNo}</td><td class="chain">${esc(e.chain)}</td><td>${esc(e.msg)}</td></tr>`).join('');
@@ -567,6 +671,8 @@ async function runBulk() {
   status.textContent = `validating ${entries.length} seeds...`;
   try {
     const L = await loadLibs();
+    await getSolCtx();
+    const chains = $('allChains').checked ? EVM_CHAINS : EVM_CHAINS.filter(c => c.name === 'Ethereum');
     const valid = [], invalid = [];
     for (const e of entries) {
       let ok = false;
@@ -585,6 +691,7 @@ async function runBulk() {
 
     const total = valid.length;
     let done = 0;
+    const started = performance.now();
     status.textContent = `checking 0/${total}`;
     const results = new Array(total);
     let nextIdx = 0;
@@ -594,19 +701,26 @@ async function runBulk() {
         if (i >= total) return;
         let r;
         try {
-          r = await checkSeed(valid[i].mnemonic);
+          r = await checkSeed(valid[i].mnemonic, chains);
         } catch (err) {
           r = { evmAddr: '', btcAddr: '', solAddr: '', sol: null, btc: null, evm: {}, fatal: err.message || String(err) };
         }
         results[i] = { ...valid[i], ...r };
         done++;
-        status.textContent = `checking ${done}/${total}`;
+        let txt = `checking ${done}/${total}`;
+        if (done >= 3 && done < total) {
+          const el = (performance.now() - started) / 1000;
+          txt += ` · ~${Math.max(1, Math.round(el / done * (total - done)))}s left`;
+        }
+        status.textContent = txt;
+        // let the browser paint between seeds
         await sleep(0);
       }
     };
     await Promise.all(Array.from({ length: Math.min(SEED_CONCURRENCY, total) }, () => worker()));
-    status.textContent = 'done';
-    out.innerHTML = renderBulk(results, invalid, entries.length);
+    const elapsedMs = performance.now() - started;
+    status.textContent = `done · ${(elapsedMs / 1000).toFixed(1)}s`;
+    out.innerHTML = renderBulk(results, invalid, entries.length, chains, elapsedMs);
   } catch (e) {
     status.textContent = e.message || String(e);
     status.className = 'status err';
